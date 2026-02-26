@@ -1,6 +1,23 @@
+import { timingSafeEqual } from "node:crypto";
 import { WecomCrypto } from "./crypto.js";
 import { logger } from "./logger.js";
 import { MessageDeduplicator } from "./utils.js";
+
+/**
+ * Constant-time string comparison to prevent timing side-channel attacks
+ * on signature verification.
+ */
+function safeCompare(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") {
+    return false;
+  }
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return timingSafeEqual(bufA, bufB);
+}
 
 /**
  * WeCom AI Bot Webhook Handler
@@ -42,11 +59,8 @@ export class WecomWebhook {
     logger.debug("Handling verify request", { timestamp, nonce });
 
     const calcSignature = this.crypto.getSignature(timestamp, nonce, echostr);
-    if (calcSignature !== signature) {
-      logger.error("Signature mismatch in verify", {
-        expected: signature,
-        calculated: calcSignature,
-      });
+    if (!safeCompare(calcSignature, signature)) {
+      logger.error("Signature mismatch in verify");
       return null;
     }
 
@@ -95,13 +109,10 @@ export class WecomWebhook {
       return null;
     }
 
-    // 2. Verify signature
+    // 2. Verify signature (timing-safe comparison to prevent side-channel attacks)
     const calcSignature = this.crypto.getSignature(timestamp, nonce, encrypt);
-    if (calcSignature !== signature) {
-      logger.error("Signature mismatch in message", {
-        expected: signature,
-        calculated: calcSignature,
-      });
+    if (!safeCompare(calcSignature, signature)) {
+      logger.error("Signature mismatch in message");
       return null;
     }
 

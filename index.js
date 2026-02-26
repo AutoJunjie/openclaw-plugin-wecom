@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as crypto from "node:crypto";
 import { mkdirSync, existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { WecomCrypto } from "./crypto.js";
 import {
   generateAgentId,
@@ -13,6 +13,31 @@ import {
 import { logger } from "./logger.js";
 import { streamManager } from "./stream-manager.js";
 import { WecomWebhook } from "./webhook.js";
+
+/**
+ * Validate that a URL is safe for server-side requests (SSRF prevention).
+ * Only allows HTTPS URLs to known WeCom domains.
+ * @param {string} urlStr - URL to validate
+ * @returns {boolean}
+ */
+function isSafeResponseUrl(urlStr) {
+  if (!urlStr || typeof urlStr !== "string") {
+    return false;
+  }
+  let parsed;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:") {
+    return false;
+  }
+  // Allow only WeCom / WeChat Work official domains.
+  const host = parsed.hostname.toLowerCase();
+  const allowedSuffixes = [".weixin.qq.com", ".work.weixin.qq.com", ".qpic.cn"];
+  return allowedSuffixes.some((suffix) => host === suffix.slice(1) || host.endsWith(suffix));
+}
 
 const DEFAULT_ACCOUNT_ID = "default";
 
@@ -112,7 +137,12 @@ function isWecomAdmin(userId, config) {
  */
 async function downloadAndDecryptImage(imageUrl, encodingAesKey, token) {
   if (!existsSync(MEDIA_CACHE_DIR)) {
-    mkdirSync(MEDIA_CACHE_DIR, { recursive: true });
+    mkdirSync(MEDIA_CACHE_DIR, { recursive: true, mode: 0o700 });
+  }
+
+  // Validate media URL origin before downloading.
+  if (!isSafeResponseUrl(imageUrl)) {
+    throw new Error(`Refusing to download image from untrusted URL: ${imageUrl.substring(0, 80)}`);
   }
 
   logger.info("Downloading encrypted image", { url: imageUrl.substring(0, 80) });
@@ -134,7 +164,7 @@ async function downloadAndDecryptImage(imageUrl, encodingAesKey, token) {
     ext = "gif";
   }
 
-  const filename = `wecom_${Date.now()}_${Math.random().toString(36).substring(2, 8)}.${ext}`;
+  const filename = `wecom_${Date.now()}_${crypto.randomBytes(4).toString("hex")}.${ext}`;
   const localPath = join(MEDIA_CACHE_DIR, filename);
   writeFileSync(localPath, decryptedBuffer);
 
@@ -154,7 +184,12 @@ async function downloadAndDecryptImage(imageUrl, encodingAesKey, token) {
  */
 async function downloadWecomFile(fileUrl, fileName, encodingAesKey, token) {
   if (!existsSync(MEDIA_CACHE_DIR)) {
-    mkdirSync(MEDIA_CACHE_DIR, { recursive: true });
+    mkdirSync(MEDIA_CACHE_DIR, { recursive: true, mode: 0o700 });
+  }
+
+  // Validate file URL origin before downloading.
+  if (!isSafeResponseUrl(fileUrl)) {
+    throw new Error(`Refusing to download file from untrusted URL: ${fileUrl.substring(0, 80)}`);
   }
 
   logger.info("Downloading encrypted file", { url: fileUrl.substring(0, 80), name: fileName });
@@ -182,7 +217,8 @@ async function downloadWecomFile(fileUrl, fileName, encodingAesKey, token) {
   const wecomCrypto = new WecomCrypto(token, encodingAesKey);
   const decryptedBuffer = wecomCrypto.decryptMedia(encryptedBuffer);
 
-  const safeName = (effectiveFileName || `file_${Date.now()}`).replace(/[/\\:*?"<>|]/g, "_");
+  // Use basename() to strip any directory components, then sanitize remaining chars.
+  const safeName = basename(effectiveFileName || `file_${Date.now()}`).replace(/[/\\:*?"<>|]/g, "_");
   const localPath = join(MEDIA_CACHE_DIR, `${Date.now()}_${safeName}`);
   writeFileSync(localPath, decryptedBuffer);
 
@@ -752,7 +788,7 @@ const wecomChannelPlugin = {
       // response_url is valid for 1 hour and can be used only once.
       // responseUrls is keyed by streamKey (fromUser for DM, chatId for group).
       const saved = responseUrls.get(ctx?.streamKey ?? userId);
-      if (saved && !saved.used && Date.now() < saved.expiresAt) {
+      if (saved && !saved.used && Date.now() < saved.expiresAt && isSafeResponseUrl(saved.url)) {
         saved.used = true;
         try {
           await fetch(saved.url, {
@@ -1715,7 +1751,7 @@ async function deliverWecomReply({ payload, senderId, streamId }) {
 
     // Layer 2: Fallback via response_url (stream closed, but response_url may still be valid)
     const saved = responseUrls.get(senderId);
-    if (saved && !saved.used && Date.now() < saved.expiresAt) {
+    if (saved && !saved.used && Date.now() < saved.expiresAt && isSafeResponseUrl(saved.url)) {
       saved.used = true;
       try {
         await fetch(saved.url, {
